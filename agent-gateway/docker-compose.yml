@@ -1,0 +1,49 @@
+# Local dev stack for Agent Gateway.
+#
+# Usage:
+#   docker compose up -d                 # postgres only (default)
+#   docker compose --profile sample up   # postgres + sample Hermes container
+#
+# The Next.js gateway itself runs on the host via `npm run dev` so its HMR
+# stays fast. Only Postgres (and optionally Hermes) run in containers.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    container_name: agent-gateway-postgres
+    environment:
+      POSTGRES_USER: agent_gateway
+      POSTGRES_PASSWORD: agent_gateway
+      POSTGRES_DB: agent_gateway
+    ports:
+      - "5432:5432"
+    volumes:
+      - agent-gateway-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_gateway -d agent_gateway"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Sample Hermes instance — listed for documentation. In production this
+  # container is provisioned / torn down per-client by DockerManager
+  # (src/lib/docker.ts) via the gateway, NOT docker compose.
+  # `profiles: ["sample"]` means it's only created when the user explicitly
+  # requests it: `docker compose --profile sample up`.
+  hermes-example:
+    image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
+    profiles: ["sample"]
+    restart: unless-stopped
+    container_name: agent-gateway-hermes-example
+    environment:
+      HERMES_WEBHOOK_URL: "http://host.docker.internal:3000/api/webhooks/hermes"
+      HERMES_MODEL_PROVIDER: "openrouter"
+    ports:
+      - "8124:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  agent-gateway-pgdata:

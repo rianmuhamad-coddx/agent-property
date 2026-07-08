@@ -1,0 +1,395 @@
+// Prisma schema for Agent Gateway.
+//
+// Authoritative spec: ../../SCHEMA.md (project root, not relative to this file).
+//
+// Conventions used throughout:
+//   - Snake_case column and table names via @map / @@map (PostgreSQL convention).
+//   - UUID primary keys (`@id @default(uuid()) @db.Uuid`).
+//   - Timestamps stored as `timestamptz`; dates as `date`.
+//   - JSON columns stored as `jsonb` for indexable queries.
+//   - All FKs cascade on client delete, EXCEPT skills (Restrict) — we don't
+//     silently lose a skill that's still wired into a client.
+//   - `prisma generate` will refresh `@prisma/client` types whenever this file
+//     changes. Run `npx prisma validate` after edits (see T1.3/T1.4 — held
+//     until Docker is available to actually `migrate dev`).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =============================================================
+// ENUMS — keep values lowercase; Phase ≥ 2 will seed display maps.
+// =============================================================
+
+enum Tier {
+  basic
+  pro
+  enterprise
+}
+
+enum ClientStatus {
+  active
+  inactive
+  suspended
+  archived
+}
+
+enum InstanceStatus {
+  provisioning
+  running
+  stopped
+  error
+  destroyed
+}
+
+/// Conversation status is its own enum (distinct from ClientStatus)
+/// per SCHEMA.md §6. Fields: active | waiting | closed.
+enum ConversationStatus {
+  active
+  waiting
+  closed
+}
+
+enum MessageRole {
+  user
+  assistant
+  system
+  tool
+}
+
+enum UsagePeriod {
+  hourly
+  daily
+  monthly
+}
+
+enum UserRole {
+  admin
+  developer
+  support
+}
+
+// =============================================================
+// MODELS
+// =============================================================
+
+/// Core table — one row per client business (real estate agency, tutoring
+/// co., etc.). SPEC §1.
+model Client {
+  id           String       @id @default(uuid()) @db.Uuid
+  name         String       @db.VarChar(255)
+  slug         String       @unique @db.VarChar(100)
+  industry     String       @db.VarChar(100)
+  tier         Tier         @default(basic)
+  status       ClientStatus @default(active)
+  contactName  String?      @map("contact_name") @db.VarChar(255)
+  contactEmail String?      @map("contact_email") @db.VarChar(255)
+  contactPhone String?      @map("contact_phone") @db.VarChar(50)
+  timezone     String?      @default("UTC") @db.VarChar(50)
+  metadata     Json         @default("{}") @db.JsonB
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+
+  instances     HermesInstance[]
+  apiKeys       ApiKey[]
+  conversations Conversation[]
+  usageLogs     UsageLog[]
+  usageCosts    UsageCost[]
+  clientSkills  ClientSkill[]
+  webhookEvents WebhookEvent[]
+
+  @@index([status], map: "idx_clients_status")
+  @@index([industry], map: "idx_clients_industry")
+  @@map("clients")
+}
+
+/// One Docker container per client (1:1 with Client). SPEC §2.
+model HermesInstance {
+  id              String         @id @default(uuid()) @db.Uuid
+  clientId        String         @unique @map("client_id") @db.Uuid
+  /// Docker engine container ID; nullable while the container is being
+  /// provisioned and before DockerManager persists it.
+  containerId     String?        @map("container_id") @db.VarChar(64)
+  containerName   String         @unique @map("container_name") @db.VarChar(255)
+  port            Int            @unique
+  /// Stored as VarChar(45) (max IPv6 length) instead of `inet`.
+  /// Prisma 7 does not expose `@db.Inet` in a portable way; the underlying
+  /// driver returns a string and PostgreSQL accepts the textual form.
+  internalIp      String?        @map("internal_ip") @db.VarChar(45)
+  imageTag        String         @default("latest") @map("image_tag") @db.VarChar(100)
+  status          InstanceStatus @default(provisioning)
+  modelProvider   String         @map("model_provider") @db.VarChar(50)
+  modelName       String         @map("model_name") @db.VarChar(100)
+  configYaml      String?        @map("config_yaml") @db.Text
+  lastHealthCheck DateTime?      @map("last_health_check") @db.Timestamptz
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz
+
+  client        Client         @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  webhookEvents WebhookEvent[]
+
+  @@index([status], map: "idx_instances_status")
+  @@map("hermes_instances")
+}
+
+/// API keys issued per client. SPEC §3.
+/// `keyHash` stores SHA-256 of the plaintext key; plaintext is shown to the
+/// user exactly once on creation (Phase 12 — T12.1).
+model ApiKey {
+  id           String    @id @default(uuid()) @db.Uuid
+  clientId     String    @map("client_id") @db.Uuid
+  name         String    @db.VarChar(255)
+  keyPrefix    String    @map("key_prefix") @db.VarChar(12)
+  keyHash      String    @unique @map("key_hash") @db.VarChar(64)
+  scopes       Json      @default("[\"chat\"]") @db.JsonB
+  rateLimitRpm Int       @default(60) @map("rate_limit_rpm")
+  isActive     Boolean   @default(true) @map("is_active")
+  lastUsedAt   DateTime? @map("last_used_at") @db.Timestamptz
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@index([clientId], map: "idx_api_keys_client")
+  @@map("api_keys")
+}
+
+/// Reusable skill templates following agentskills.io format. SPEC §4.
+/// The `skillMd` column stores the full file (YAML frontmatter + body);
+/// `referenceFiles` / `scriptFiles` are file manifests (paths + summaries).
+model Skill {
+  id             String   @id @default(uuid()) @db.Uuid
+  name           String   @db.VarChar(100)
+  displayName    String   @map("display_name") @db.VarChar(255)
+  version        String   @db.VarChar(20)
+  description    String   @db.Text
+  industry       String?  @db.VarChar(100)
+  category       String   @db.VarChar(100)
+  skillMd        String   @map("skill_md") @db.Text
+  referenceFiles Json     @default("[]") @map("reference_files") @db.JsonB
+  scriptFiles    Json     @default("[]") @map("script_files") @db.JsonB
+  license        String?  @db.VarChar(100)
+  compatibility  String?  @db.VarChar(500)
+  isPublished    Boolean  @default(false) @map("is_published")
+  changelog      String?  @db.Text
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  clientSkills ClientSkill[]
+
+  @@unique([name, version], map: "idx_skills_name_version")
+  @@index([category], map: "idx_skills_category")
+  @@index([industry], map: "idx_skills_industry")
+  @@map("skills")
+}
+
+/// Junction: which skills a client has enabled. SPEC §5.
+/// Skill deletion is `Restrict` — if a skill is still in `client_skills`,
+/// it cannot be deleted from the library (Phase 8 should soft-archive instead).
+model ClientSkill {
+  id         String   @id @default(uuid()) @db.Uuid
+  clientId   String   @map("client_id") @db.Uuid
+  skillId    String   @map("skill_id") @db.Uuid
+  config     Json     @default("{}") @db.JsonB
+  isActive   Boolean  @default(true) @map("is_active")
+  assignedAt DateTime @default(now()) @map("assigned_at") @db.Timestamptz
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  skill  Skill  @relation(fields: [skillId], references: [id], onDelete: Restrict)
+
+  @@unique([clientId, skillId])
+  @@index([clientId], map: "idx_client_skills_client")
+  @@index([skillId], map: "idx_client_skills_skill")
+  @@map("client_skills")
+}
+
+/// Top-level conversation records received from Hermes webhooks. SPEC §6.
+/// `(clientId, externalId)` is unique for de-duplicating webhook replays
+/// (Phase 6 idempotency rule, AGENTS.md #15).
+model Conversation {
+  id             String             @id @default(uuid()) @db.Uuid
+  clientId       String             @map("client_id") @db.Uuid
+  externalId     String?            @map("external_id") @db.VarChar(255)
+  channel        String             @db.VarChar(50)
+  endUserId      String?            @map("end_user_id") @db.VarChar(255)
+  endUserName    String?            @map("end_user_name") @db.VarChar(255)
+  status         ConversationStatus @default(active)
+  metadata       Json               @default("{}") @db.JsonB
+  messageCount   Int                @default(0) @map("message_count")
+  firstMessageAt DateTime?          @map("first_message_at") @db.Timestamptz
+  lastMessageAt  DateTime?          @map("last_message_at") @db.Timestamptz
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  client   Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@unique([clientId, externalId], map: "idx_conversations_external")
+  @@index([clientId], map: "idx_conversations_client")
+  @@index([status], map: "idx_conversations_status")
+  @@index([lastMessageAt(sort: Desc)], map: "idx_conversations_last_msg")
+  @@index([channel], map: "idx_conversations_channel")
+  @@map("conversations")
+}
+
+/// Individual messages inside a conversation. SPEC §7.
+model Message {
+  id             String      @id @default(uuid()) @db.Uuid
+  conversationId String      @map("conversation_id") @db.Uuid
+  externalId     String?     @map("external_id") @db.VarChar(255)
+  role           MessageRole
+  content        String      @db.Text
+  contentType    String?     @default("text") @map("content_type") @db.VarChar(50)
+  toolCalls      Json?       @map("tool_calls") @db.JsonB
+  toolResults    Json?       @map("tool_results") @db.JsonB
+  tokensIn       Int?        @map("tokens_in")
+  tokensOut      Int?        @map("tokens_out")
+  model          String?     @db.VarChar(100)
+  latencyMs      Int?        @map("latency_ms")
+  error          String?     @db.Text
+  metadata       Json        @default("{}") @db.JsonB
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, externalId], map: "idx_messages_external")
+  @@index([conversationId], map: "idx_messages_conversation")
+  @@index([createdAt], map: "idx_messages_created")
+  @@index([role], map: "idx_messages_role")
+  @@map("messages")
+}
+
+/// Aggregated usage for billing & analytics. SPEC §8.
+/// Exactly one row per (client, date, period). Aggregation job (Phase 11)
+/// upserts on this compound key.
+model UsageLog {
+  id                 String      @id @default(uuid()) @db.Uuid
+  clientId           String      @map("client_id") @db.Uuid
+  date               DateTime    @db.Date
+  period             UsagePeriod @default(daily)
+  requestCount       Int         @default(0) @map("request_count")
+  tokensIn           BigInt      @default(0) @map("tokens_in")
+  tokensOut          BigInt      @default(0) @map("tokens_out")
+  totalTokens        BigInt      @default(0) @map("total_tokens")
+  estimatedCostCents Int         @default(0) @map("estimated_cost_cents")
+  modelBreakdown     Json        @default("{}") @map("model_breakdown") @db.JsonB
+  conversationsTotal Int         @default(0) @map("conversations_total")
+  errorsTotal        Int         @default(0) @map("errors_total")
+  createdAt          DateTime    @default(now()) @map("created_at") @db.Timestamptz
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, date, period])
+  @@index([clientId], map: "idx_usage_logs_client")
+  @@index([date], map: "idx_usage_logs_date")
+  @@index([period], map: "idx_usage_logs_period")
+  @@map("usage_logs")
+}
+
+/// Per-model cost rollup (Phase 15). One row per (client, model,
+/// date, period) with the token totals AND the cost in cents
+/// computed at rollup time. The `estimatedCostCents` is the
+/// IMMUTABLE BILLING BASELINE — cost rates are applied at rollup
+/// time and never recomputed. When model rates change, only
+/// post-change rows reflect the new rate; historical rows keep
+/// the rate-at-the-time.
+///
+/// The rollup reads `usage_logs.modelBreakdown` JSONB and writes
+/// one row per (client, model, date). Idempotent via the unique
+/// key — re-running the rollup over the same window is a no-op
+/// if the source data hasn't changed.
+model UsageCost {
+  id                 String      @id @default(uuid()) @db.Uuid
+  clientId           String      @map("client_id") @db.Uuid
+  model              String      @db.VarChar(100)
+  period             UsagePeriod @default(daily)
+  date               DateTime    @db.Date
+  requestCount       Int         @default(0) @map("request_count")
+  tokensIn           BigInt      @default(0) @map("tokens_in")
+  tokensOut          BigInt      @default(0) @map("tokens_out")
+  totalTokens        BigInt      @default(0) @map("total_tokens")
+  /// Cost in cents, computed at rollup time using the hardcoded
+  /// `MODEL_COSTS` map (see `src/lib/model-costs.ts`). Do NOT
+  /// recompute on read — historical rows must reflect the rate
+  /// at the time of the rollup, not the current rate.
+  estimatedCostCents Int         @default(0) @map("estimated_cost_cents")
+  createdAt          DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, model, date, period], map: "idx_usage_costs_unique")
+  @@index([clientId], map: "idx_usage_costs_client")
+  @@index([model], map: "idx_usage_costs_model")
+  @@index([date], map: "idx_usage_costs_date")
+  @@map("usage_costs")
+}
+
+/// Raw webhook payloads from Hermes instances. SPEC §9.
+/// `processed=false` is the poll target for the async processor (Phase 6).
+/// `instanceId` is `SetNull` (not `Cascade`) so we keep audit history even
+/// if a container is destroyed.
+model WebhookEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  clientId       String   @map("client_id") @db.Uuid
+  instanceId     String?  @map("instance_id") @db.Uuid
+  eventType      String   @map("event_type") @db.VarChar(100)
+  payload        Json     @db.JsonB
+  signatureValid Boolean? @map("signature_valid")
+  processed      Boolean  @default(false)
+  /// Phase 11: terminal-failure reason when `processed=true` but the row
+  /// reached MAX_RETRIES without ever succeeding. One of:
+  ///   - INVALID_ENVELOPE (terminal, will never parse)
+  ///   - PARSE_ERROR (terminal, malformed JSON)
+  ///   - MAX_RETRIES_EXCEEDED (terminal after backoff exhausted)
+  /// NULL while the row is still pending or successfully processed.
+  errorCode      String?  @map("error_code") @db.VarChar(100)
+  /// Phase 11: how many times the reprocessor has attempted this row.
+  /// Bumped BEFORE dispatch so a crash mid-processor still counts as
+  /// one attempt; the next poll will pick up only when `nextRetryAt`
+  /// has elapsed.
+  attempts       Int      @default(0)
+  /// Phase 11: when the next reprocessor poll is allowed to pick this
+  /// row. NULL means "available immediately" (fresh or never-failed row).
+  /// `receivedAt` keeps the original intake timestamp for audit.
+  nextRetryAt    DateTime? @map("next_retry_at") @db.Timestamptz
+  receivedAt     DateTime  @default(now()) @map("received_at") @db.Timestamptz
+
+  client   Client          @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  instance HermesInstance? @relation(fields: [instanceId], references: [id], onDelete: SetNull)
+
+  @@index([clientId], map: "idx_webhooks_client")
+  @@index([eventType], map: "idx_webhooks_event_type")
+  @@index([processed], map: "idx_webhooks_processed")
+  @@index([receivedAt(sort: Desc)], map: "idx_webhooks_received")
+  // Phase 11: the `idx_webhooks_retry_queue` partial index (filtered
+  // on `processed=false`) is created via the companion SQL file
+  // `prisma/sql/retry-queue-index.sql` because `prisma db push` wraps
+  // every statement in a transaction — `CREATE INDEX CONCURRENTLY`
+  // cannot run inside a transaction. Apply it after `db push` with
+  //   npm run db:apply-retry-index
+  // The reprocessor's WHERE clause is still fast against the unfiltered
+  // `idx_webhooks_processed` index until the partial is in place.
+  @@map("webhook_events")
+}
+
+/// Agency staff users for the internal dashboard. SPEC §10.
+/// Phase 2 wires NextAuth Credentials + bcrypt against this table.
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  email        String    @unique @db.VarChar(255)
+  name         String    @db.VarChar(255)
+  passwordHash String    @map("password_hash") @db.VarChar(255)
+  role         UserRole  @default(support)
+  isActive     Boolean   @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("users")
+}

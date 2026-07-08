@@ -1,0 +1,12 @@
+node_modules
+.next
+build
+dist
+out
+*.tsbuildinfo
+.env
+.env.local
+.env.*.local
+prisma/migrations
+public
+package-lock.json
